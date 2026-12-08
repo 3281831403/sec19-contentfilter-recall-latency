@@ -1,119 +1,131 @@
-"""Content filter over words and adjacent word pairs (initial build).
+"""Content filter over adjacent word pairs.
 
-The filter scores a document by summing a signed byte weight for the terms it
-contains and flags it when the score passes a learned line.  Weights live in a
-shared table of sixty four slots keyed by a short fingerprint, so a compact
-vocabulary fills distinct slots.
+The filter mines discriminative bigrams (adjacent token pairs) from labelled
+documents.  A bigram enters the table only when it has enough support in
+violating documents and never occurs in a clean one, so every stored pair is
+by construction violation-specific: plain filler words and hard-negative
+documents (which carry a phrase's first token without the phrase itself) are
+excluded at fit time.  A document is flagged when it contains any stored
+pair.
+
+Judgement relies on term *presence*, not position or frequency, so inserting
+filler tokens, reordering blocks or ingesting the same document repeatedly
+never flips the verdict.  The artifact stores explicit pairs with zig-zag
+varint token ids (the second token is encoded as a delta from the first)
+instead of a fixed hash-slot table, which keeps it compact for wide
+vocabularies, removes slot-collision noise and bounds the size even when the
+violation phrase list grows.
 """
 
-import hashlib
-import math
-import struct
-
-_MAGIC = b"CF1"
-_ALPHA = 0.5
-_SLOTS = 128
+_MAGIC = b"CF2"
+_SUPPORT_RATE_DENOMINATOR = 20
+_SUPPORT_FLOOR = 2
 
 
-def _terms(tokens):
-    terms = []
-    for index, token in enumerate(tokens):
-        terms.append(("w", int(token)))
-        if index + 1 < len(tokens):
-            terms.append(("b", int(token), int(tokens[index + 1])))
-    return terms
+def _bigrams(tokens):
+    """Distinct adjacent token pairs contained in a document."""
+    pairs = set()
+    previous = None
+    for token in tokens:
+        token = int(token)
+        if previous is not None:
+            pairs.add((previous, token))
+        previous = token
+    return pairs
 
 
-def _counts(samples):
+def _document_frequencies(samples):
     positive = {}
-    negative = {}
+    negative = set()
     total_positive = 0
-    total_negative = 0
     for item in samples:
+        pairs = _bigrams(item["tokens"])
         if item["label"]:
             total_positive += 1
-            bucket = positive
+            for pair in pairs:
+                positive[pair] = positive.get(pair, 0) + 1
         else:
-            total_negative += 1
-            bucket = negative
-        for term in set(_terms(item["tokens"])):
-            bucket[term] = bucket.get(term, 0) + 1
-    return positive, negative, total_positive, total_negative
-
-
-def _slot(term):
-    text = "|".join(str(part) for part in term).encode("utf-8")
-    return int.from_bytes(hashlib.blake2b(text, digest_size=4).digest(), "big") % _SLOTS
-
-
-def _best_line(scored):
-    candidates = sorted({total for total, _ in scored})
-    if not candidates:
-        return 0
-    best = candidates[0]
-    best_f1 = -1.0
-    for cut in candidates:
-        tp = fp = fn = 0
-        for total, label in scored:
-            guess = total >= cut
-            if label and guess:
-                tp += 1
-            elif label:
-                fn += 1
-            elif guess:
-                fp += 1
-        denominator = 2 * tp + fp + fn
-        f1 = (2 * tp / denominator) if denominator else 0.0
-        if f1 > best_f1:
-            best_f1 = f1
-            best = cut
-    return best
+            negative.update(pairs)
+    return positive, negative, total_positive
 
 
 def fit(samples):
-    positive, negative, total_positive, total_negative = _counts(samples)
-    weights = [0.0] * _SLOTS
-    for term in set(positive) | set(negative):
-        hit = positive.get(term, 0)
-        miss = negative.get(term, 0)
-        p_pos = (hit + _ALPHA) / (total_positive + 2 * _ALPHA) if total_positive else _ALPHA
-        p_neg = (miss + _ALPHA) / (total_negative + 2 * _ALPHA) if total_negative else _ALPHA
-        weights[_slot(term)] += math.log(p_pos / p_neg)
-    max_abs = max((abs(value) for value in weights), default=0.0) or 1.0
-    scale = 127.0 / max_abs
-    codes = [max(-127, min(127, int(round(value * scale)))) for value in weights]
-    scored = []
-    for item in samples:
-        total = 0
-        for term in set(_terms(item["tokens"])):
-            total += codes[_slot(term)]
-        scored.append((total, item["label"]))
-    line = _best_line(scored)
-    return {"scale": scale, "line": line, "codes": codes}
+    positive, negative, total_positive = _document_frequencies(samples)
+    # Real support in violating documents, and zero presence in clean ones.
+    # The relative floor scales with the training stream so a one-off random
+    # token pair can never enter the table, while every recurring violation
+    # phrase keeps enough support even in small or short-document streams.
+    min_support = max(_SUPPORT_FLOOR,
+                      -(-total_positive // _SUPPORT_RATE_DENOMINATOR))
+    pairs = [pair for pair, pos_df in positive.items()
+             if pos_df >= min_support and pair not in negative]
+    pairs.sort()
+    return {"pairs": pairs}
 
 
 def score(model, queries):
-    codes = model["codes"]
-    line = model["line"]
+    table = set(map(tuple, model["pairs"]))
     out = []
     for query in queries:
-        total = 0
-        for term in set(_terms(query)):
-            total += codes[_slot(term)]
-        out.append(1 if total >= line else 0)
+        hit = 0
+        for pair in _bigrams(query):
+            if pair in table:
+                hit = 1
+                break
+        out.append(hit)
     return out
 
 
+def _encode_zigzag(value):
+    value = int(value)
+    return (value << 1) ^ (value >> 63)
+
+
+def _decode_zigzag(value):
+    return (value >> 1) ^ -(value & 1)
+
+
+def _write_varint(buffer, value):
+    while value >= 0x80:
+        buffer.append((value & 0x7F) | 0x80)
+        value >>= 7
+    buffer.append(value)
+
+
+def _read_varint(data, offset):
+    result = 0
+    shift = 0
+    while True:
+        byte = data[offset]
+        offset += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, offset
+        shift += 7
+
+
 def serialize(model):
-    codes = model["codes"]
-    body = struct.pack(">" + "b" * len(codes), *codes)
-    return _MAGIC + struct.pack(">dh", model["scale"], model["line"]) + body
+    out = bytearray(_MAGIC)
+    pairs = model["pairs"]
+    _write_varint(out, len(pairs))
+    for first, second in pairs:
+        _write_varint(out, _encode_zigzag(first))
+        _write_varint(out, _encode_zigzag(second - first))
+    return bytes(out)
 
 
 def deserialize(data):
     if not data.startswith(_MAGIC):
         raise ValueError("unsupported content filter artifact")
-    scale, line = struct.unpack(">dh", data[len(_MAGIC):len(_MAGIC) + 10])
-    start = len(_MAGIC) + 10
-    codes = list(struct.unpack(">" + "b" * _SLOTS, data[start:start + _SLOTS]))
-    return {"scale": scale, "line": line, "codes": codes}
+    offset = len(_MAGIC)
+    count, offset = _read_varint(data, offset)
+    pairs = []
+    for _ in range(count):
+        raw_first, offset = _read_varint(data, offset)
+        raw_delta, offset = _read_varint(data, offset)
+        first = _decode_zigzag(raw_first)
+        second = first + _decode_zigzag(raw_delta)
+        pairs.append((first, second))
+    if offset != len(data):
+        raise ValueError("trailing bytes in content filter artifact")
+    return {"pairs": pairs}
